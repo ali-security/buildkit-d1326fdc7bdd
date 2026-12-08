@@ -9,28 +9,33 @@ permissions:
   contents: read
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated Go test names to run (empty = full suite)'
+        required: false
+        default: ''
 
 env:
   GO_VERSION: "1.25"
   SETUP_BUILDX_VERSION: "edge"
   SETUP_BUILDKIT_IMAGE: "moby/buildkit:latest"
   DESTDIR: "./bin"
+  # bake-action's build-record artifact (*.dockerbuild) is not a plain zip artifact; keep artifacts to the real outputs
+  DOCKER_BUILD_RECORD_UPLOAD: "false"
+  # prints the pass/fail/skip counts and every skipped test grouped by its skip reason from the go test JSON report
+  TEST_REPORT_JQ: |
+    (map(select(.Test != null and .Action == "output" and (.Output | test("^\\s+[^ ]+\\.go:[0-9]+: ")))) | group_by(.Package + " " + .Test) | map({key: (.[0].Package + " " + .[0].Test), value: (last.Output | sub("^\\s+[^ ]+\\.go:[0-9]+: "; "") | rtrimstr("\n"))}) | from_entries) as $why
+    | ([.[] | select(.Test != null and .Action == "pass")] | length) as $pass
+    | ([.[] | select(.Test != null and .Action == "fail")] | length) as $fail
+    | [.[] | select(.Test != null and .Action == "skip") | {t: .Test, r: ($why[.Package + " " + .Test] // "(no reason given)")}] as $skips
+    | "TEST RESULTS: \($pass) passed, \($fail) failed, \($skips | length) skipped",
+      ($skips | group_by(.r) | .[] | "SKIPPED (\(length)) reason=\"\(.[0].r)\": \(map(.t) | join(", "))")
 
 jobs:
   build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +80,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -128,6 +134,10 @@ jobs:
           if [ -n "${{ matrix.worker }}" ]; then
             testFlags="${testFlags} --run=TestIntegration/$testSliceOffset.*/worker=${{ matrix.worker }}"
           fi
+          testFilter="${{ inputs.test-filter }}"
+          if [ -n "$testFilter" ]; then
+            echo "TESTRUN=^(${testFilter// /|})\$" >> $GITHUB_ENV
+          fi
           echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
         shell: bash
       -
@@ -166,18 +176,17 @@ jobs:
             -- \
               "-mod=vendor" \
               "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
-              "-covermode" "atomic" ${{ env.TESTFLAGS }}
+              "-covermode" "atomic" ${{ env.TESTFLAGS }} ${TESTRUN:+"--run=$TESTRUN"}
         shell: bash
       -
-        name: Send to Codecov
+        name: Test results and skip report
         if: always()
-        uses: codecov/codecov-action@v5
-        with:
-          directory: ./bin/testreports
-          env_vars: RUNNER_OS
-          flags: unit
-          disable_file_fixes: true
-          token: ${{ secrets.CODECOV_TOKEN }}  # used to upload coverage reports: https://github.com/moby/buildkit/pull/4660#issue-2142122533
+        run: |
+          for f in ./bin/testreports/go-test-report-*.json; do
+            echo "== $f"
+            jq -rs "$TEST_REPORT_JQ" "$f"
+          done
+        shell: bash
       -
         name: Generate annotations
         if: always()
@@ -199,6 +208,7 @@ jobs:
 
   test-freebsd-amd64:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     needs:
       - build
     env:
@@ -233,7 +243,14 @@ jobs:
           sudo apt-get install -y libvirt-dev libvirt-daemon libvirt-daemon-system vagrant vagrant-libvirt ruby-libvirt
           sudo systemctl enable --now libvirtd
           sudo chmod a+rw /var/run/libvirt/libvirt-sock
-          vagrant plugin install vagrant-libvirt
+          # gems released after this release (fog-core 2.7.0 needs excon ~> 1.10, fog-json 1.5.0 needs json >= 2.19)
+          # conflict with the gems embedded in vagrant; keep vagrant-libvirt's dependency tree at its release-era versions
+          vagrant plugin install fog-core --plugin-version 2.6.0
+          vagrant plugin install multi_json --plugin-version 1.17.0
+          vagrant plugin install fog-json --plugin-version 1.2.0
+          vagrant plugin install fog-libvirt --plugin-version 0.13.2
+          vagrant plugin install nokogiri --plugin-version 1.18.10
+          vagrant plugin install vagrant-libvirt --plugin-version 0.12.2
           vagrant --version
       -
         name: Set up vagrant
@@ -259,9 +276,196 @@ jobs:
         run: |
           vagrant ssh -- "sudo cat /vagrant/.tmp/logs/containerd"
 
+  test-linux-amd64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      TESTFLAGS: "-v --parallel=6 --timeout=30m"
+      GOTESTSUM_FORMAT: "standard-verbose"
+      TEST_IMAGE_BUILD: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        pkg: [./...]
+        skip-integration-tests: [1]
+    steps:
+      -
+        name: Prepare
+        run: |
+          echo "TEST_REPORT_NAME=${{ github.job }}-$(echo "${{ matrix.pkg }}-${{ matrix.skip-integration-tests }}" | tr -dc '[:alnum:]-\n\r' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+          testFlags="${{ env.TESTFLAGS }}"
+          testFilter="${{ inputs.test-filter }}"
+          if [ -n "$testFilter" ]; then
+            testFlags="${testFlags} --run=^(${testFilter// /|})\$"
+          fi
+          echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+      -
+        name: Expose GitHub Runtime
+        uses: crazy-max/ghaction-github-runtime@v3
+      -
+        name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          version: ${{ env.SETUP_BUILDX_VERSION }}
+          driver-opts: image=${{ env.SETUP_BUILDKIT_IMAGE }}
+      -
+        name: Build test image
+        uses: docker/bake-action@v6
+        with:
+          targets: integration-tests
+          set: |
+            *.cache-from=type=gha,scope=build-integration-tests
+            *.cache-to=type=gha,scope=build-integration-tests,repository=${{ github.repository }},ghtoken=${{ secrets.GITHUB_TOKEN }}
+      -
+        name: Test
+        run: |
+          ./hack/test integration
+        env:
+          TEST_REPORT_SUFFIX: -${{ env.TEST_REPORT_NAME }}
+          TESTPKGS: ${{ matrix.pkg }}
+          SKIP_INTEGRATION_TESTS: ${{ matrix.skip-integration-tests }}
+          CACHE_FROM: type=gha,scope=build-integration-tests
+      -
+        name: Test results and skip report
+        if: always()
+        run: |
+          for f in ./bin/testreports/go-test-report-*.json; do
+            echo "== $f"
+            jq -rs "$TEST_REPORT_JQ" "$f"
+          done
+        shell: bash
+
+  test-macos-amd64:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    env:
+      TESTFLAGS: "-v --timeout=60m"
+      GOTESTSUM_FORMAT: "standard-verbose"
+      GOTESTSUM_VERSION: "v1.9.0"
+      # buildkit has no darwin daemon: these packages exercise Linux/containerd-only mount and exec paths
+      DARWIN_EXCLUDED_PKGS: "github.com/moby/buildkit/(cache|cache/contenthash|source/http|source/git|worker/containerd)"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+        pkg: [./...]
+        skip-integration-tests: [1]
+    steps:
+      -
+        name: Prepare
+        run: |
+          echo "TEST_REPORT_NAME=${{ github.job }}-$(echo "${{ matrix.pkg }}-${{ matrix.skip-integration-tests }}" | tr -dc '[:alnum:]-\n\r' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+          testFlags="${{ env.TESTFLAGS }}"
+          testFilter="${{ inputs.test-filter }}"
+          if [ -n "$testFilter" ]; then
+            echo "TESTRUN=^(${testFilter// /|})\$" >> $GITHUB_ENV
+          fi
+          echo "TESTFLAGS=${testFlags}" >> $GITHUB_ENV
+        shell: bash
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+      -
+        name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: false
+      -
+        name: Install gotestsum
+        run: |
+          go install "gotest.tools/gotestsum@${GOTESTSUM_VERSION}"
+          echo "$(go env GOPATH)/bin" >> $GITHUB_PATH
+      -
+        name: Test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SKIP_INTEGRATION_TESTS: ${{ matrix.skip-integration-tests }}
+        run: |
+          mkdir -p ./bin/testreports
+          gotestsum \
+            --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
+            --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
+            --packages="$(go list -mod=vendor ${{ matrix.pkg }} | grep -v -x -E "$DARWIN_EXCLUDED_PKGS" | tr '\n' ' ')" \
+            -- \
+              "-mod=vendor" ${{ env.TESTFLAGS }} ${TESTRUN:+"--run=$TESTRUN"}
+          echo "Packages excluded on macOS (run on the Linux and Windows legs instead):"
+          echo "  cache, cache/contenthash, source/http: snapshot.localMounter is not implemented on darwin (snapshot/localmounter_darwin.go returns 'not implemented')"
+          echo "  source/git: the non-linux git path re-execs a 'umask-git' helper that buildkit only ships for its supported platforms; fetch tests cannot exec git on darwin"
+          echo "  worker/containerd: TestMain starts the integration registry mirror, which panics on darwin (no containerd worker on macOS)"
+        shell: bash
+      -
+        name: Test results and skip report
+        if: always()
+        run: |
+          for f in ./bin/testreports/go-test-report-*.json; do
+            echo "== $f"
+            jq -rs "$TEST_REPORT_JQ" "$f"
+          done
+        shell: bash
+
+  module-zip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v5
+        with:
+          path: src
+      -
+        name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: false
+      -
+        name: Create module zip
+        run: |
+          mkdir -p "$RUNNER_TEMP/modzip" "$GITHUB_WORKSPACE/modzip-out"
+          cd "$RUNNER_TEMP/modzip"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+            "log"
+            "os"
+
+            "golang.org/x/mod/module"
+            "golang.org/x/mod/zip"
+          )
+
+          func main() {
+            m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+            f, err := os.Create(os.Args[4])
+            if err != nil {
+              log.Fatal(err)
+            }
+            defer f.Close()
+            if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+              log.Fatal(err)
+            }
+          }
+          EOF
+          go mod init example.com/modzip
+          go get golang.org/x/mod@v0.28.0
+          go run . github.com/moby/buildkit v0.25.1 "$GITHUB_WORKSPACE/src" "$GITHUB_WORKSPACE/modzip-out/v0.25.1.zip"
+          unzip -l "$GITHUB_WORKSPACE/modzip-out/v0.25.1.zip" | tail -1
+      -
+        name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: modzip-out/v0.25.1.zip
+          if-no-files-found: error
+
   sandbox-build:
     if: ${{ github.repository == 'moby/buildkit' }}
     runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

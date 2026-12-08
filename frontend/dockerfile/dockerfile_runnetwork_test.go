@@ -30,10 +30,10 @@ func init() {
 
 func testRunDefaultNetwork(t *testing.T, sb integration.Sandbox) {
 	if os.Getenv("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS") == "" {
-		t.SkipNow()
+		t.Skip("network integration tests are opt-in via BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS, which only the Linux integration-tests image sets (they run Linux busybox containers)")
 	}
 	if sb.Rootless() { // bridge is not used by default, even with detach-netns
-		t.SkipNow()
+		t.Skip("not supported in rootless mode")
 	}
 
 	f := getFrontend(t, sb)
@@ -64,7 +64,7 @@ RUN ip link show eth0
 
 func testRunNoNetwork(t *testing.T, sb integration.Sandbox) {
 	if os.Getenv("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS") == "" {
-		t.SkipNow()
+		t.Skip("network integration tests are opt-in via BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS, which only the Linux integration-tests image sets (they run Linux busybox containers)")
 	}
 
 	f := getFrontend(t, sb)
@@ -99,7 +99,7 @@ RUN --network=none ! ip link show eth0
 
 func testRunHostNetwork(t *testing.T, sb integration.Sandbox) {
 	if os.Getenv("BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS") == "" {
-		t.SkipNow()
+		t.Skip("network integration tests are opt-in via BUILDKIT_RUN_NETWORK_INTEGRATION_TESTS, which only the Linux integration-tests image sets (they run Linux busybox containers)")
 	}
 
 	f := getFrontend(t, sb)
